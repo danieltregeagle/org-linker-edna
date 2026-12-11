@@ -116,6 +116,44 @@ S is a string formatted as org edna ids property value."
     (when (string-match "ids(\\([^)]*\\)).*" s)
       (split-string (match-string 1 s)))))
 
+(defun org-linker-edna--split-conditionals (s)
+  "Split edna string S into (CONDITIONALS . PLAIN).
+CONDITIONALS is the list of top-level `if ... endif' clauses, each whole, and
+PLAIN is the rest as one string.  The ids inside a clause belong to its
+conditions, so they must never be merged with the ids outside it."
+  (let ((depth 0) (clause nil) (clauses nil) (plain nil))
+    (dolist (tok (org-linker-edna--split-edna-tokens (or s "")))
+      (cond
+       ((equal tok "if") (setq depth (1+ depth)) (push tok clause))
+       ((= depth 0) (push tok plain))
+       (t (push tok clause)
+          (when (equal tok "endif")
+            (setq depth (1- depth))
+            (when (= depth 0)
+              (push (mapconcat #'identity (nreverse clause) " ") clauses)
+              (setq clause nil))))))
+    ;; An `if' with no `endif' is malformed: leave it with the plain part.
+    (cons (nreverse clauses)
+          (mapconcat #'identity (append (nreverse plain) (nreverse clause)) " "))))
+
+(defun org-linker-edna--join-conditionals (conditionals plain)
+  "Join CONDITIONALS and PLAIN back into one property value.
+The clauses go first: edna lets targets found before an `if' leak into it, so
+a clause placed after other finders would act on their headings too."
+  (string-trim (mapconcat #'identity
+                          (append conditionals
+                                  (unless (string-blank-p (or plain "")) (list plain)))
+                          " ")))
+
+(defun org-linker-edna--all-ids (s)
+  "Return every distinct id in S, inside `if ... endif' clauses or not."
+  (let ((start 0) (ids nil))
+    (while (and s (string-match "ids(\\([^)]*\\))" s start))
+      (setq start (match-end 0))
+      (dolist (id (split-string (match-string 1 s)))
+        (unless (member id ids) (push id ids))))
+    (nreverse ids)))
+
 (defun org-linker-edna-get-or-create-id-for-marker (m)
   "Get or create an ID for the heading at marker M."
   (with-current-buffer (marker-buffer m)
@@ -134,7 +172,7 @@ S is a string formatted as org edna ids property value."
   "Collect ID references from PROPERTY at point with heading text.
 Returns alist of (DISPLAY-STRING . ID-STRING) for completing-read."
   (let* ((prop-val (org-entry-get (point) property))
-         (ids (org-linker-edna-ids prop-val))
+         (ids (org-linker-edna--all-ids prop-val))
          result)
     (dolist (id-str ids (nreverse result))
       (let* ((bare-id (replace-regexp-in-string
@@ -165,7 +203,8 @@ Appends SOURCE's ID to TARGET's existing IDs, deduplicating."
 (defun org-linker-edna-set-blocker (source target)
   "Append SOURCE's ID to BLOCKER on TARGET, preserving all existing tokens.
 Deduplicates: if the ID is already present it is not added again."
-  (let* ((existing (org-entry-get target "BLOCKER"))
+  (let* ((split (org-linker-edna--split-conditionals (org-entry-get target "BLOCKER")))
+         (existing (cdr split))
          (existing-ids (org-linker-edna-ids existing))
          (source-id (concat "\"id:" (org-linker-edna-get-or-create-id-for-marker source) "\""))
          (new-ids (if (member source-id existing-ids)
@@ -177,7 +216,8 @@ Deduplicates: if the ID is already present it is not added again."
                   (replace-regexp-in-string "ids([^)]*)" "" existing))))
          (parts (delq nil (list ids-block
                                 (when (and rest (not (string-blank-p rest))) rest))))
-         (new-val (string-trim (mapconcat #'identity parts " "))))
+         (new-val (org-linker-edna--join-conditionals
+                   (car split) (mapconcat #'identity parts " "))))
     (org-entry-put target "BLOCKER" new-val)))
 
 
@@ -426,7 +466,8 @@ Uses `completing-read-multiple' with all available actions."
 (defun org-linker-edna-set-trigger (source target)
   "Append SOURCE's ID and actions to TRIGGER on TARGET, preserving all existing tokens.
 Deduplicates IDs: if already present, skips adding it but still appends actions."
-  (let* ((existing (org-entry-get target "TRIGGER"))
+  (let* ((split (org-linker-edna--split-conditionals (org-entry-get target "TRIGGER")))
+         (existing (cdr split))
          (existing-ids (org-linker-edna-ids existing))
          (source-id (concat "\"id:" (org-linker-edna-get-or-create-id-for-marker source) "\""))
          (new-ids (if (member source-id existing-ids)
@@ -442,7 +483,8 @@ Deduplicates IDs: if already present, skips adding it but still appends actions.
          (parts (delq nil (list ids-block
                                 (when (and rest (not (string-blank-p rest))) rest)
                                 (when (not (string-blank-p action-str)) action-str))))
-         (new-val (string-trim (mapconcat #'identity parts " "))))
+         (new-val (org-linker-edna--join-conditionals
+                   (car split) (mapconcat #'identity parts " "))))
     (org-entry-put target "TRIGGER" new-val)))
 
 
@@ -590,8 +632,11 @@ Prompts for a finder, consideration, and condition, then appends to any existing
               (dolist (tr triggers)
                 (insert (format "  - %s\n" (car tr))))
               (when trigger-raw
+                (dolist (clause (car (org-linker-edna--split-conditionals trigger-raw)))
+                  (insert (format "\n  Conditional: %s\n" clause)))
                 (let ((actions (replace-regexp-in-string
-                                "ids([^)]*)" "" trigger-raw)))
+                                "ids([^)]*)" ""
+                                (cdr (org-linker-edna--split-conditionals trigger-raw)))))
                   (when (not (string-blank-p (string-trim actions)))
                     (insert (format "\n  Actions: %s\n"
                                     (string-trim actions)))))))
@@ -624,8 +669,11 @@ Returns a list of non-empty token strings."
   "Collect all removable tokens from PROPERTY at point.
 Returns an alist of (DISPLAY-STRING . TOKEN-STRING).
 ID-based tokens show the heading text; predicate/action tokens show as-is."
-  (let* ((prop-val (org-entry-get (point) property))
+  (let* ((split (org-linker-edna--split-conditionals (org-entry-get (point) property)))
+         (prop-val (org-string-nw-p (cdr split)))
          result)
+    (dolist (clause (car split))
+      (push (cons (format "[if] %s" clause) clause) result))
     (when prop-val
       ;; Collect ID-based tokens (individual IDs within ids(...))
       (let ((ids (org-linker-edna-ids prop-val)))
@@ -676,6 +724,9 @@ for removing multiple tokens at once."
                                              tokens-to-remove))
                (pred-tokens (cl-remove-if (lambda (tok) (string-prefix-p "\"id:" tok))
                                           tokens-to-remove))
+               (split (org-linker-edna--split-conditionals prop-val))
+               (clauses (cl-remove-if (lambda (c) (member c tokens-to-remove)) (car split)))
+               (prop-val (cdr split))
                ;; Rebuild IDs: keep those not in id-tokens
                (all-ids (org-linker-edna-ids prop-val))
                (remaining-ids (cl-remove-if (lambda (id) (member id id-tokens)) all-ids))
@@ -690,7 +741,8 @@ for removing multiple tokens at once."
                (parts (delq nil (list ids-block
                                       (when remaining-preds
                                         (mapconcat #'identity remaining-preds " ")))))
-               (new-val (string-trim (mapconcat #'identity parts " "))))
+               (new-val (org-linker-edna--join-conditionals
+                         clauses (mapconcat #'identity parts " "))))
           (if (string-blank-p new-val)
               (org-entry-delete (point) property)
             (org-entry-put (point) property new-val))
@@ -763,22 +815,27 @@ If both are already present, removes them; otherwise adds them."
   (org-back-to-heading)
   (let* ((blocker (org-entry-get (point) "BLOCKER"))
          (trigger (org-entry-get (point) "TRIGGER"))
-         (b-tokens (when blocker (org-linker-edna--split-edna-tokens (string-trim blocker))))
-         (t-tokens (when trigger (org-linker-edna--split-edna-tokens (string-trim trigger))))
+         ;; `if ... endif' clauses are kept whole, out of the token lists.
+         (b-split (org-linker-edna--split-conditionals blocker))
+         (t-split (org-linker-edna--split-conditionals trigger))
+         (b-tokens (org-linker-edna--split-edna-tokens (cdr b-split)))
+         (t-tokens (org-linker-edna--split-edna-tokens (cdr t-split)))
          (has-blocker (member "previous-sibling" b-tokens))
          (has-trigger-finder (member "next-sibling" t-tokens))
          (removing (and has-blocker has-trigger-finder)))
     (if removing
         (progn
           (let* ((rb (delete "previous-sibling" (copy-sequence b-tokens)))
-                 (new-b (string-trim (mapconcat #'identity rb " "))))
+                 (new-b (org-linker-edna--join-conditionals
+                         (car b-split) (mapconcat #'identity rb " "))))
             (if (string-blank-p new-b)
                 (org-entry-delete (point) "BLOCKER")
               (org-entry-put (point) "BLOCKER" new-b)))
           (let* ((rt (cl-remove-if (lambda (tok)
                                      (member tok '("next-sibling" "todo!(TODO)")))
                                    (copy-sequence t-tokens)))
-                 (new-t (string-trim (mapconcat #'identity rt " "))))
+                 (new-t (org-linker-edna--join-conditionals
+                         (car t-split) (mapconcat #'identity rt " "))))
             (if (string-blank-p new-t)
                 (org-entry-delete (point) "TRIGGER")
               (org-entry-put (point) "TRIGGER" new-t)))
@@ -797,14 +854,16 @@ If both tokens are already present, removes them; otherwise appends them."
   (interactive)
   (org-back-to-heading)
   (let* ((existing (org-entry-get (point) "TRIGGER"))
-         (tokens (when existing (org-linker-edna--split-edna-tokens (string-trim existing))))
+         (split (org-linker-edna--split-conditionals existing))
+         (tokens (org-linker-edna--split-edna-tokens (cdr split)))
          (has-finder (member "children" tokens))
          (has-action (member "todo!(TODO)" tokens)))
     (if (and has-finder has-action)
         (let* ((remaining (cl-remove-if (lambda (tok)
                                           (member tok '("children" "todo!(TODO)")))
                                         (copy-sequence tokens)))
-               (new-val (string-trim (mapconcat #'identity remaining " "))))
+               (new-val (org-linker-edna--join-conditionals
+                         (car split) (mapconcat #'identity remaining " "))))
           (if (string-blank-p new-val)
               (org-entry-delete (point) "TRIGGER")
             (org-entry-put (point) "TRIGGER" new-val))
